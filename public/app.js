@@ -8,6 +8,8 @@ const CHUNK = 18 * 1024 * 1024;      // under telegram's 20MB download cap
 const HASH_LIMIT = 64 * 1024 * 1024; // sha256 files up to this, meta-hash beyond
 const DL_CONCURRENCY = 3;            // parallel chunk downloads
 const UL_CONCURRENCY = 2;            // parallel chunk uploads
+const UL_RETRIES = 5;                // tries per piece before the file is given up on
+const UL_WAITS = [1000, 2000, 4000, 8000, 15000]; // ms between those tries
 
 const $ = (id) => document.getElementById(id);
 const te = new TextEncoder();
@@ -110,19 +112,77 @@ async function api(method, path, body, extraHeaders) {
     const data = await res.json().catch(() => ({}));
     const e = new Error(data.error || res.statusText);
     e.code = data.code;
+    e.status = res.status;
+    e.retryAfter = data.retryAfter;
     throw e;
   }
   return res.json();
 }
-async function apiRaw(method, path, bytes) {
+async function apiRaw(method, path, bytes, extraHeaders) {
   const res = await fetch('/api' + path, {
     method,
-    headers: { authorization: 'Bearer ' + authToken },
+    headers: { authorization: 'Bearer ' + authToken, ...(extraHeaders || {}) },
     body: bytes,
   });
-  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || res.statusText);
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    const e = new Error(data.error || res.statusText);
+    e.status = res.status;
+    e.retryAfter = data.retryAfter;
+    throw e;
+  }
   return res;
 }
+
+// ---- retries ----
+// a phone drops connections all the time, and it freezes a page the moment you
+// switch apps. neither should cost a whole video. no status means the request
+// never got an answer at all; 422 means it was damaged on the way.
+const retryable = (e) =>
+  !e.status || e.status === 408 || e.status === 422 || e.status === 429 || e.status >= 500;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const whenVisible = () => new Promise((resolve) => {
+  if (!document.hidden) return resolve();
+  const seen = () => {
+    if (document.hidden) return;
+    document.removeEventListener('visibilitychange', seen);
+    resolve();
+  };
+  document.addEventListener('visibilitychange', seen);
+});
+
+async function withRetry(fn) {
+  for (let attempt = 0; ; ) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (!retryable(e)) throw e;
+      // failing while out of sight is the phone's doing, not the network's: it
+      // doesn't use up a try, and carries on when you come back.
+      if (document.hidden) { await whenVisible(); continue; }
+      if (attempt >= UL_RETRIES) throw e;
+      const wait = e.retryAfter ? e.retryAfter * 1000 : UL_WAITS[Math.min(attempt, UL_WAITS.length - 1)];
+      attempt++;
+      await sleep(wait);
+    }
+  }
+}
+
+// ---- keep the page awake while uploading ----
+let wakeLock = null;
+let uploading = false;
+async function holdAwake() {
+  try {
+    if (uploading && !wakeLock && !document.hidden && navigator.wakeLock) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    }
+  } catch { /* low battery or unsupported: the upload just runs without it */ }
+}
+document.addEventListener('visibilitychange', holdAwake);
+window.addEventListener('beforeunload', (e) => {
+  if (uploading) { e.preventDefault(); e.returnValue = ''; }
+});
 
 // ---- concurrency pool ----
 async function pool(items, limit, worker) {
@@ -177,6 +237,8 @@ async function unlock(secret, remember, invite) {
   if (remember) localStorage.setItem('sanduk.secret', secret);
   show('screen-app');
   await refresh();
+  // uploads abandoned over a week ago. nothing depends on this working.
+  api('POST', '/files/cleanup').catch(() => {});
   if (pendingShared.length) {
     const shared = pendingShared;
     pendingShared = [];
@@ -670,6 +732,8 @@ async function uploadFiles(fileList) {
 
   const status = $('upload-status');
   status.hidden = false;
+  uploading = true;
+  holdAwake();
   $('upload-label').textContent = 'checking for duplicates...';
   $('upload-pct').textContent = '';
 
@@ -679,7 +743,7 @@ async function uploadFiles(fileList) {
   } catch {}
 
   const items = groupLivePairs(files);
-  let ok = 0, skipped = 0;
+  let ok = 0, skipped = 0, failed = 0;
 
   for (let n = 0; n < items.length; n++) {
     const item = items[n];
@@ -706,15 +770,19 @@ async function uploadFiles(fileList) {
       }
       ok++;
     } catch (e) {
-      toast(`failed: ${item.photo.name} \u2014 ${e.message}`);
+      failed++;
+      toast(`failed: ${item.photo.name} \u2014 ${e.message}. add it again to continue where it stopped.`);
     }
   }
 
+  uploading = false;
+  if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
   status.hidden = true;
   $('upload-bar').style.width = '0%';
   const bits = [];
   if (ok) bits.push(`${ok} locked away`);
   if (skipped) bits.push(`${skipped} skipped (already in the chest)`);
+  if (failed) bits.push(`${failed} failed, add again to continue`);
   if (bits.length) toast(bits.join(' \u00b7 '));
   refresh();
 }
@@ -724,25 +792,42 @@ async function uploadOne(file, contentHash, onProgress) {
   const nameEnc = await encStr(file.name, nameIv);
   const chunkCount = Math.max(1, Math.ceil(file.size / CHUNK));
 
-  const { id } = await api('POST', '/files', {
-    nameEnc,
-    nameIv: b64(nameIv),
-    mime: file.type || 'application/octet-stream',
-    size: file.size,
-    chunkCount,
-    contentHash,
-  });
+  /* Pick up an earlier attempt at this same file, if there is one. Only worth
+   * asking about a file big enough to span several pieces. */
+  let id = null;
+  let already = new Set();
+  if (chunkCount > 1) {
+    try {
+      const q = new URLSearchParams({ hash: contentHash, size: String(file.size), chunks: String(chunkCount) });
+      const found = await withRetry(() => api('GET', `/files/resume?${q}`));
+      if (found.id) { id = found.id; already = new Set(found.done); }
+    } catch { /* then it starts from the beginning, as it always did */ }
+  }
+  if (!id) {
+    ({ id } = await withRetry(() => api('POST', '/files', {
+      nameEnc,
+      nameIv: b64(nameIv),
+      mime: file.type || 'application/octet-stream',
+      size: file.size,
+      chunkCount,
+      contentHash,
+    })));
+  }
 
-  const idxs = Array.from({ length: chunkCount }, (_, i) => i);
-  let done = 0;
+  const idxs = Array.from({ length: chunkCount }, (_, i) => i).filter((i) => !already.has(i));
+  let done = already.size;
+  if (done) onProgress(Math.round((done / chunkCount) * 100));
   await pool(idxs, UL_CONCURRENCY, async (i) => {
     const slice = file.slice(i * CHUNK, Math.min(file.size, (i + 1) * CHUNK));
     const iv = randIv();
     const ct = await enc(iv, await slice.arrayBuffer());
-    await apiRaw('PUT', `/files/${id}/chunks/${i}?iv=${encodeURIComponent(b64(iv))}`, ct);
+    const sha = hex(await crypto.subtle.digest('SHA-256', ct));
+    await withRetry(() => apiRaw('PUT', `/files/${id}/chunks/${i}?iv=${encodeURIComponent(b64(iv))}`, ct, { 'x-chunk-sha256': sha }));
     done++;
     onProgress(Math.round((done / chunkCount) * 100));
   });
+
+  $('upload-label').textContent = `finishing ${file.name}...`;
 
   const thumb = await makeThumb(file).catch(() => null);
   if (thumb) {
@@ -753,7 +838,7 @@ async function uploadOne(file, contentHash, onProgress) {
     } catch {}
   }
 
-  await api('POST', `/files/${id}/complete`);
+  await withRetry(() => api('POST', `/files/${id}/complete`));
   return id;
 }
 

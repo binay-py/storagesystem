@@ -7,6 +7,9 @@
 const CHUNK_LIMIT = 20 * 1024 * 1024; // telegram getFile caps downloads at 20MB
 const TRASH_TTL = 30 * 24 * 60 * 60 * 1000; // 30 days
 const PAGE_SIZE = 500; // rows per page of the timeline
+const GCM_TAG = 16; // AES-GCM adds this many bytes to every encrypted chunk
+const STALE_UPLOAD = 7 * 24 * 60 * 60 * 1000; // unfinished uploads kept this long, for resuming
+const STALE_BATCH = 3; // per request: each chunk is a telegram call, and workers cap those
 
 // cursor = "<timestamp>_<row id>". the id breaks ties when two files share a
 // timestamp, which is common for a burst of camera-roll uploads.
@@ -60,8 +63,26 @@ async function tgSendDocument(env, bytes, filename) {
     body: form,
   });
   const data = await res.json();
-  if (!data.ok) throw new Error(`telegram upload failed: ${data.description}`);
-  return { fileId: data.result.document.file_id, messageId: data.result.message_id };
+  if (!data.ok) {
+    const e = new Error(`telegram upload failed: ${data.description}`);
+    // passed on so the client can tell "wait and try again" from "this is broken"
+    if (data.error_code === 429) {
+      e.status = 429;
+      e.retryAfter = data.parameters && data.parameters.retry_after;
+    } else if (data.error_code >= 500) {
+      e.status = 502;
+    }
+    throw e;
+  }
+  const doc = data.result.document;
+  // telegram says how much it stored. a piece it holds short can never decrypt.
+  if (typeof doc.file_size === 'number' && doc.file_size !== bytes.byteLength) {
+    await tgDeleteMessage(env, data.result.message_id);
+    const e = new Error(`telegram stored ${doc.file_size} bytes of ${bytes.byteLength}`);
+    e.status = 502;
+    throw e;
+  }
+  return { fileId: doc.file_id, messageId: data.result.message_id };
 }
 
 async function tgFetchFile(env, tgFileId) {
@@ -106,7 +127,7 @@ export default {
     try {
       return await route(request, env, url, userId);
     } catch (e) {
-      return err(e.message || 'internal error', 500);
+      return json({ error: e.message || 'internal error', retryAfter: e.retryAfter }, e.status || 500);
     }
   },
 };
@@ -267,6 +288,40 @@ async function route(request, env, url, userId) {
     return json({ hashes: results.map((r) => r.h) });
   }
 
+  // GET /files/resume?hash=&size=&chunks= -> an unfinished upload of this same
+  // file, and which pieces it already has. must stay above GET /files/:id.
+  if (method === 'GET' && path === '/files/resume') {
+    const hash = url.searchParams.get('hash');
+    const size = Number(url.searchParams.get('size'));
+    const chunks = Number(url.searchParams.get('chunks'));
+    if (!hash || !size || !chunks) return err('missing fields', 400);
+    const file = await env.DB.prepare(
+      `SELECT id FROM files
+       WHERE user_id = ? AND content_hash = ? AND size = ? AND chunk_count = ?
+         AND status = 'uploading' AND deleted_at IS NULL
+       ORDER BY created_at DESC LIMIT 1`
+    )
+      .bind(userId, hash, size, chunks)
+      .first();
+    if (!file) return json({ id: null, done: [] });
+    const { results } = await env.DB.prepare('SELECT idx FROM chunks WHERE file_id = ?')
+      .bind(file.id)
+      .all();
+    return json({ id: file.id, done: results.map((r) => r.idx) });
+  }
+
+  // POST /files/cleanup -> let go of uploads abandoned long enough ago that
+  // nobody is coming back to resume them. a few per call; the app calls on unlock.
+  if (method === 'POST' && path === '/files/cleanup') {
+    const { results } = await env.DB.prepare(
+      `SELECT id FROM files WHERE user_id = ? AND status = 'uploading' AND created_at < ? LIMIT ?`
+    )
+      .bind(userId, now - STALE_UPLOAD, STALE_BATCH)
+      .all();
+    for (const row of results) await destroyFile(env, row.id, userId);
+    return json({ ok: true, removed: results.length });
+  }
+
   // POST /files/bulk {action, fileIds} -> trash | restore | delete | favorite | unfavorite
   if (method === 'POST' && path === '/files/bulk') {
     const { action, fileIds } = await request.json();
@@ -309,6 +364,21 @@ async function route(request, env, url, userId) {
     const bytes = await request.arrayBuffer();
     if (bytes.byteLength === 0) return err('empty chunk', 400);
     if (bytes.byteLength > CHUNK_LIMIT) return err(`chunk too large`, 413);
+    if (Number(idxStr) >= file.chunk_count) return err('chunk out of range', 400);
+
+    // the client's hash of what it sent. a mismatch means the piece was damaged
+    // on the way here, and it is refused before telegram ever gets it.
+    const claimed = request.headers.get('x-chunk-sha256');
+    if (claimed) {
+      const digest = await crypto.subtle.digest('SHA-256', bytes);
+      const actual = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+      if (actual !== claimed) return err('chunk damaged in transit', 422);
+    }
+
+    // a retry after a lost reply lands here with the piece already stored
+    const previous = await env.DB.prepare('SELECT tg_message_id FROM chunks WHERE file_id = ? AND idx = ?')
+      .bind(fileId, Number(idxStr))
+      .first();
 
     const tg = await tgSendDocument(env, bytes, `${fileId}.${idxStr}.bin`);
     await env.DB.prepare(
@@ -317,6 +387,7 @@ async function route(request, env, url, userId) {
     )
       .bind(fileId, Number(idxStr), tg.fileId, tg.messageId, iv, bytes.byteLength)
       .run();
+    if (previous && previous.tg_message_id) await tgDeleteMessage(env, previous.tg_message_id);
     return json({ ok: true });
   }
 
@@ -325,11 +396,17 @@ async function route(request, env, url, userId) {
     const [, fileId] = m;
     const file = await ownedFile(env, fileId, userId);
     if (!file) return err('not found', 404);
-    const row = await env.DB.prepare('SELECT COUNT(*) AS n FROM chunks WHERE file_id = ?')
+    const row = await env.DB.prepare(
+      'SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM chunks WHERE file_id = ?'
+    )
       .bind(fileId)
       .first();
     if (row.n !== file.chunk_count)
       return err(`expected ${file.chunk_count} chunks, got ${row.n}`, 409);
+    // every byte of the file has to be accounted for, not just every piece
+    const expected = file.size + GCM_TAG * file.chunk_count;
+    if (row.bytes !== expected)
+      return err(`expected ${expected} bytes, got ${row.bytes}`, 409);
     await env.DB.prepare("UPDATE files SET status = 'ready' WHERE id = ?").bind(fileId).run();
     return json({ ok: true });
   }
