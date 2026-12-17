@@ -11,8 +11,6 @@ A zero-knowledge personal photo and video vault using browser encryption, Cloudf
   <img src="docs/sanduk-flow.gif" alt="A photo is encrypted in the browser, split into chunks, routed by a Cloudflare Worker into a private Telegram channel. The key never leaves the browser." width="100%">
 </p>
 
-> Repository name is `storagesystem`; product name is **Sanduk**.
-
 ## What you need
 
 | Requirement | Why |
@@ -26,8 +24,8 @@ A zero-knowledge personal photo and video vault using browser encryption, Cloudf
 1. **Clone and install Wrangler**
 
 ```bash
-git clone https://github.com/binay-py/storagesystem.git
-cd storagesystem
+git clone https://github.com/binay-py/sanduk.git
+cd sanduk
 npm install -g wrangler
 wrangler login
 ```

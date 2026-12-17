@@ -56,7 +56,7 @@ Before posting publicly:
 >
 > It is early-stage and I’m looking for feedback on setup reliability, threat-model clarity, and backup/recovery workflow.
 >
-> Repo: https://github.com/binay-py/storagesystem
+> Repo: https://github.com/binay-py/sanduk
 
 ### Hacker News
 
